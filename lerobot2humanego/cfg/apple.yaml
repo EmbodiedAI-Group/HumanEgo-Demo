@@ -1,0 +1,56 @@
+# ==============================================================================
+# apple (LeRobot v3.0) -> HumanEgo conversion config
+# ==============================================================================
+
+# --- Paths (relative to the HumanEgo repo root) ---
+src_root: "./data/apple_latest_20261019"       # delivery root (datasets/, sessions/)
+out_root: "./data/apple/ego_stereo"            # data_root/<task>/<source_type>/<session>
+qc_root: "./data/apple/qc"
+
+# --- Image (V1): direct resize, no crop / flip / undistortion ---
+out_w: 640
+out_h: 480
+
+# --- Hand frame (A2): MANO joint indices (meta/ego_training.json joint_order) ---
+# Aria MPS: 6 = THUMB_INTERMEDIATE (thumb MCP), 8 = INDEX_PROXIMAL (index MCP)
+hand_side: "right"
+hand_index: 1                 # hand_order = [left, right]
+joint_wrist: 0
+joint_thumb_base: 2           # thumb_mcp
+joint_thumb_tip: 4
+joint_index_base: 5           # index_mcp
+joint_index_tip: 8
+smooth_sg_window: 21          # same as AriaHands.yaml
+smooth_sg_polyorder: 2
+
+# --- Grasp (A3): thumb-tip / index-tip distance ---
+grasp_threshold: 0.09         # Aria default 0.105 is tuned for bread; apple is ~8-9 cm
+grasp_smooth_win: 5
+grasp_flicker_max_len: 5
+
+# --- Hand gaps (A4) ---
+max_interp_gap: 10            # interpolate gaps of <= N frames in world frame; longer gaps stay empty
+
+# --- Objects (A5): obj1 is the anchor (static fixture), skipped by latching ---
+objects:
+  obj1: "metal_box_0"
+  obj2: "apple_0"
+anchor_key: "obj1"
+latch_max_dist: 0.20          # same as DatasetGen
+
+# --- Metadata (A6) ---
+finished_frames: 30           # fallback when no grasp release is found (AriaPhases.finished_frames)
+
+# --- Arm segmentation (V2) ---
+arm_prompt: "human arms . human hands ."
+box_threshold: 0.3
+text_threshold: 0.25
+dino_model_dir: "./checkpoints/grounding-dino-tiny"
+sam2_checkpoint: "/robot/robot-rfm/user/syf/code/cv/sam2/weights/sam2.1_hiera_tiny.pt"
+sam2_config: "configs/sam2.1/sam2.1_hiera_t.yaml"
+mask_area_jump_ratio: 0.5     # re-detect when mask area changes by more than this fraction
+
+# --- LaMa (V4) / VisualKpts (V5) ---
+lama_onnx: "./checkpoints/lama/lama_fp32.onnx"
+lama_cfg: "./cfg/preprocess/base/Lama.yaml"
+visualkpts_cfg: "./cfg/preprocess/base/VisualKpts.yaml"
