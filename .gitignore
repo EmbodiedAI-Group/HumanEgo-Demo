@@ -1,0 +1,55 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# ---- Environments ----
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# ---- Data, checkpoints, experiment outputs ----
+data/
+checkpoints/
+runs/
+outputs/
+wandb/
+mlruns/
+lightning_logs/
+tensorboard/
+events.out.tfevents.*
+*.log
+
+# ---- Model weights ----
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.engine
+*.h5
+
+# ---- Caches ----
+.hf_cache/
+.cache/
+.torch/
+
+# ---- Local agent sessions (never commit transcripts) ----
+.claude-local/
+
+# ---- Editors / OS ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
