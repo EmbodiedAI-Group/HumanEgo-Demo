@@ -48,40 +48,124 @@ def deep(a) -> np.ndarray:
     return np.asarray(a, dtype=np.float64)
 
 
-def load_episode(src_root: str, episode: str) -> dict:
-    ds = os.path.join(src_root, "datasets", episode, "v3.0")
-    df = pd.read_parquet(os.path.join(ds, "data", "chunk-000", "file-000.parquet"))
+def _read_episode_table(df: pd.DataFrame, K: np.ndarray, calib: dict, objects: pd.DataFrame, video: str) -> dict:
     df = df.sort_values("frame_index").reset_index(drop=True)
-    frame_idx = df["frame_index"].to_numpy().astype(int)
-
-    with open(os.path.join(src_root, "sessions", episode, "calibration.json")) as f:
-        calib = json.load(f)["intrinsics"]["cam0"]
-
-    obj = pd.read_parquet(os.path.join(ds, "meta", "ego_objects", "objects.parquet"))
-
     return {
-        "frame_idx": frame_idx,
+        "frame_idx": df["frame_index"].to_numpy().astype(int),
         "ts_ns": df["ego.source.session_time_ns"].to_numpy().astype(np.int64),
         "c2w": np.stack([deep(x) for x in df["observation.camera_pose"]]),             # [T,4,4] T_world_cam0
         "c2w_valid": df["observation.camera_pose_valid"].to_numpy().astype(bool),
         "mano": np.stack([deep(x) for x in df["observation.mano_joints"]]),            # [T,2,21,3] cam0
         "mano_valid": np.stack([deep(x) for x in df["observation.mano_valid"]]),       # [T,2]
         "eef_pose": np.stack([deep(x) for x in df["observation.eef_pose"]]),           # [T,2,7] QC only
-        "K": np.array(calib["K"], dtype=np.float64).reshape(3, 3),
+        "hands_json": df["ego.hands.json"].tolist(),                                   # cam0 detector boxes, QC only
+        "K": K, "dist": np.array(calib.get("distortion", [0.0] * 8)[:8], dtype=np.float64),
         "src_w": int(calib["width"]), "src_h": int(calib["height"]),
-        "objects": obj,
-        "video": os.path.join(ds, "videos", "observation.images.cam0", "chunk-000", "file-000.mp4"),
+        "objects": objects,
+        "video": video,
     }
 
 
+def load_episode(src_root: str, episode: str, layout: str = "per_episode_dirs") -> dict:
+    """
+    per_episode_dirs: apple_latest_20261019 delivery
+        datasets/<episode>/v3.0/{data,videos,meta}, sessions/<episode>/calibration.json
+    lerobot_dataset: one LeRobot dataset with one data/video file per episode (apple_grasp delivery)
+        episode name = "episode_XXXXXX"; calibration under provenance/<episode>/meta/batch_input/
+    """
+    if layout == "per_episode_dirs":
+        ds = os.path.join(src_root, "datasets", episode, "v3.0")
+        df = pd.read_parquet(os.path.join(ds, "data", "chunk-000", "file-000.parquet"))
+        calib_path = os.path.join(src_root, "sessions", episode, "calibration.json")
+        objects = pd.read_parquet(os.path.join(ds, "meta", "ego_objects", "objects.parquet"))
+        video = os.path.join(ds, "videos", "observation.images.cam0", "chunk-000", "file-000.mp4")
+    elif layout == "lerobot_dataset":
+        ep_idx = int(episode.split("_")[-1])
+        meta = pd.read_parquet(os.path.join(src_root, "meta", "episodes", "chunk-000", "file-000.parquet"))
+        row = meta[meta["episode_index"] == ep_idx].iloc[0]
+        vk = "videos/observation.images.cam0/"
+        if float(row[vk + "from_timestamp"]) != 0.0:
+            raise ValueError(f"{episode}: video does not start at t=0 (shared video files are not supported)")
+        df = pd.read_parquet(os.path.join(
+            src_root, "data", f"chunk-{int(row['data/chunk_index']):03d}", f"file-{int(row['data/file_index']):03d}.parquet"))
+        df = df[df["episode_index"] == ep_idx]
+        calib_path = os.path.join(src_root, "provenance", episode, "meta", "batch_input", "calibration.json")
+        objects = pd.read_parquet(os.path.join(src_root, "meta", "ego_objects", "objects.parquet"))
+        objects = objects[objects["episode_index"] == ep_idx]
+        video = os.path.join(src_root, "videos", "observation.images.cam0",
+                             f"chunk-{int(row[vk + 'chunk_index']):03d}", f"file-{int(row[vk + 'file_index']):03d}.mp4")
+    else:
+        raise ValueError(f"Unknown src_layout: {layout}")
+
+    with open(calib_path) as f:
+        calib = json.load(f)["intrinsics"]["cam0"]
+    K = np.array(calib["K"], dtype=np.float64).reshape(3, 3)
+    return _read_episode_table(df, K, calib, objects, video)
+
+
+def list_episodes(src_root: str, layout: str) -> list:
+    if layout == "per_episode_dirs":
+        return sorted(os.listdir(os.path.join(src_root, "datasets")))
+    meta = pd.read_parquet(os.path.join(src_root, "meta", "episodes", "chunk-000", "file-000.parquet"))
+    return [f"episode_{int(i):06d}" for i in sorted(meta["episode_index"])]
+
+
 def object_tracks(obj_df: pd.DataFrame, object_id: str, frame_idx: np.ndarray) -> dict:
-    """Per-frame delivered object pose and box corners (world), aligned to frame_idx."""
+    """Per-frame delivered object pose and box corners (world), aligned to frame_idx.
+
+    Frames with world_pose_valid=False have no pose; `valid` marks the frames that do.
+    Box geometry (corners/dims) comes from the first valid frame (fixed shared model).
+    """
     o = obj_df[obj_df["object_id"] == object_id].set_index("frame_index")
-    T = np.stack([deep(o.loc[f, "T_world_object"]) for f in frame_idx])
-    corners_w = np.stack([deep(o.loc[f, "corners_world_m"]) for f in frame_idx])
-    corners_obj = deep(o.loc[frame_idx[0], "corners_object_m"])  # object-frame box corners [8,3]
-    return {"T_world": T, "corners_world": corners_w, "corners_obj": corners_obj,
-            "dims": deep(o.loc[frame_idx[0], "dimensions_m"])}
+    T = len(frame_idx)
+    valid = np.array([f in o.index and bool(o.loc[f, "world_pose_valid"]) for f in frame_idx])
+    if not valid.any():
+        raise ValueError(f"{object_id}: no valid world pose in this episode")
+    f0 = frame_idx[np.argmax(valid)]
+    T_world = np.full((T, 4, 4), np.nan)
+    corners_w = np.full((T, 8, 3), np.nan)
+    for t, f in enumerate(frame_idx):
+        if valid[t]:
+            T_world[t] = deep(o.loc[f, "T_world_object"])
+            corners_w[t] = deep(o.loc[f, "corners_world_m"])
+    return {"T_world": T_world, "corners_world": corners_w, "valid": valid,
+            "corners_obj": deep(o.loc[f0, "corners_object_m"]),
+            "dims": deep(o.loc[f0, "dimensions_m"]),
+            "origin": [o.loc[f, "origin"] if f in o.index else "missing" for f in frame_idx]}
+
+
+def fill_object_poses(T_world: np.ndarray, valid: np.ndarray, static: bool) -> tuple:
+    """Fills invalid frames. Static: the first valid pose for every frame.
+    Moving: interior gaps lerp + SLERP in world, head/tail gaps hold the nearest valid pose.
+    Returns (poses [T,4,4], filled mask)."""
+    T = len(T_world)
+    vi = np.where(valid)[0]
+    if static:
+        return np.repeat(T_world[vi[0]][None], T, axis=0), ~valid
+    out = T_world.copy()
+    for s, e in _runs(~valid):
+        if s == 0 or e == T:
+            out[s:e] = T_world[e] if s == 0 else T_world[s - 1]
+            continue
+        A, B = T_world[s - 1], T_world[e]
+        slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([A[:3, :3], B[:3, :3]])))
+        for t in range(s, e):
+            a = (t - (s - 1)) / (e - (s - 1))
+            out[t] = np.eye(4)
+            out[t][:3, :3] = slerp(a).as_matrix()
+            out[t][:3, 3] = (1 - a) * A[:3, 3] + a * B[:3, 3]
+    return out, ~valid
+
+
+def detector_boxes(hands_json: list, side: str) -> np.ndarray:
+    """Per-frame cam0 hand detector box [T,4] (source pixels) for `side`, NaN when absent. QC only."""
+    out = np.full((len(hands_json), 4), np.nan)
+    for t, s in enumerate(hands_json):
+        for h in (json.loads(s) if isinstance(s, str) else s) or []:
+            if h.get("camera_id") == "cam0" and h.get("handedness") == side and h.get("bbox_xyxy"):
+                out[t] = h["bbox_xyxy"]
+                break
+    return out
 
 
 # ==============================================================================
@@ -286,7 +370,8 @@ def rel_repo(path: str) -> str:
 def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False) -> str:
     os.chdir(REPO)
     cfg = load_cfg(cfg_path)
-    ep = load_episode(cfg.src_root, episode)
+    ep = load_episode(cfg.src_root, episode, cfg.get("src_layout", "per_episode_dirs"))
+    obj_source = cfg.get("object_pose_source", "latch")
     T = len(ep["frame_idx"])
     if not ep["c2w_valid"].all():
         raise ValueError(f"{episode}: camera_pose invalid on {int((~ep['c2w_valid']).sum())} frames")
@@ -308,17 +393,28 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
 
     # --- A5 ---
     objs = {k: object_tracks(ep["objects"], oid, ep["frame_idx"]) for k, oid in cfg.objects.items()}
-    obj_static = {k: v["T_world"][0] for k, v in objs.items()}
-    obj_poses, is_dyn, events = run_latching(
+    obj_static = {k: v["T_world"][np.argmax(v["valid"])] for k, v in objs.items()}
+    latch_poses, is_dyn, events = run_latching(
         {side: hand["poses"]}, {side: hand["grasp"].astype(float)}, obj_static,
         anchor_key=cfg.anchor_key, max_dist=cfg.latch_max_dist)
+    obj_poses = latch_poses
+    obj_filled = {k: ~v["valid"] for k, v in objs.items()}
+    if obj_source == "delivered":
+        # Object tokens / corners follow the delivered per-frame poses; the anchor is declared static.
+        # Latching is still run for is_dynamic (grasp state) and the finished label.
+        filled = {k: fill_object_poses(v["T_world"], v["valid"], static=(k == cfg.anchor_key))
+                  for k, v in objs.items()}
+        obj_filled = {k: f[1] for k, f in filled.items()}
+        obj_poses = [{k: filled[k][0][t] for k in objs} for t in range(T)]
+    elif obj_source != "latch":
+        raise ValueError(f"Unknown object_pose_source: {obj_source}")
 
     # --- A6 ---
     finished = finished_flags(T, events, cfg.finished_frames)
     world_transforms = {"cam0": ep["c2w"][0].tolist(),
                         "virtual_static_anchor": obj_static[cfg.anchor_key].tolist()}
 
-    # --- V3: corners follow the same (latched) pose as the object tokens ---
+    # --- V3: corners follow the same pose as the object tokens ---
     tracks = {k: np.zeros((T, 8, 2)) for k in objs}
     vis = {k: np.zeros((T, 8)) for k in objs}
     for t in range(T):
@@ -388,7 +484,9 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
             "w": cfg.out_w, "h": cfg.out_h, "fps": 30, "k": K.tolist(), "n_frames": T,
             "src_wh": [ep["src_w"], ep["src_h"]], "objects": dict(cfg.objects),
             "anchor_key": cfg.anchor_key, "hand_side": side,
-            "latch_events": events,
+            "latch_events": events, "object_pose_source": obj_source,
+            "object_filled_frames": {k: int(v.sum()) for k, v in obj_filled.items()},
+            "object_dims_m": {k: objs[k]["dims"].tolist() for k in objs},
             "finished_start": int(np.argmax(finished > 0)) if finished.any() else None}
     with open(os.path.join(pre_dir, "session_meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
@@ -399,14 +497,18 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
         interpolated=hand["interpolated"], grasp=hand["grasp"], tip_dist=hand["tip_dist"],
         joints_w=hand["joints_w"], eef_pose=ep["eef_pose"], finished=finished,
         hand_pose=np.stack([p if p is not None else np.full((4, 4), np.nan) for p in hand["poses"]]),
-        **{f"{k}_T_latched": np.stack([obj_poses[t][k] for t in range(T)]) for k in objs},
+        **{f"{k}_T_token": np.stack([obj_poses[t][k] for t in range(T)]) for k in objs},
+        **{f"{k}_T_latched": np.stack([latch_poses[t][k] for t in range(T)]) for k in objs},
         **{f"{k}_T_delivered": objs[k]["T_world"] for k in objs},
         **{f"{k}_corners_obj": objs[k]["corners_obj"] for k in objs},
         **{f"{k}_is_dynamic": np.array([is_dyn[t][k] for t in range(T)]) for k in objs},
+        **{f"{k}_delivered_valid": objs[k]["valid"] for k in objs},
+        **{f"{k}_dims": objs[k]["dims"] for k in objs},
+        det_bbox_src=detector_boxes(ep["hands_json"], side), K_src=ep["K"], dist_src=ep["dist"],
     )
     print(f"[convert] {episode}: {T} frames, hand valid {int(hand['valid'].sum())}, "
           f"interpolated {int(hand['interpolated'].sum())}, grasp frames {int(hand['grasp'].sum())}, "
-          f"latch events {events}")
+          f"latch events {events}, objects from {obj_source}")
     return sess_dir
 
 

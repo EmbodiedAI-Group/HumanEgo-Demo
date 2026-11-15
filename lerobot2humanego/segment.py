@@ -89,7 +89,8 @@ def bad_frames(masks: np.ndarray, jump_ratio: float) -> list:
     return bad
 
 
-def segment(episode: str, cfg_path: str = DEFAULT_CFG, hand_valid=None):
+def segment(episode: str, cfg_path: str = DEFAULT_CFG, hand_valid=None, seg: "ArmSegmenter" = None):
+    """`seg`: optional prebuilt ArmSegmenter, reused across episodes in batch runs."""
     os.chdir(REPO)
     cfg = load_cfg(cfg_path)
     all_data = os.path.join(cfg.out_root, episode, "preprocess", "all_data")
@@ -97,7 +98,7 @@ def segment(episode: str, cfg_path: str = DEFAULT_CFG, hand_valid=None):
     n = len(frame_dirs)
     imgs = [cv2.imread(os.path.join(d, "rgb.png")) for d in frame_dirs]
 
-    seg = ArmSegmenter(cfg)
+    seg = seg or ArmSegmenter(cfg)
     tmp = tempfile.mkdtemp(prefix=f"sam2_{episode}_")
     try:
         for i, im in enumerate(imgs):

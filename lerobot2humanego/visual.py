@@ -40,7 +40,8 @@ def make_lama(cfg):
     return lama_mod.LamaEngine(cfg.lama_cfg)
 
 
-def render(episode: str, cfg_path: str = DEFAULT_CFG, skip_lama: bool = False):
+def render(episode: str, cfg_path: str = DEFAULT_CFG, skip_lama: bool = False, lama=None):
+    """`lama`: optional prebuilt LamaEngine, reused across episodes in batch runs."""
     os.chdir(REPO)
     cfg = load_cfg(cfg_path)
     sess_dir = os.path.join(cfg.out_root, episode)
@@ -48,7 +49,7 @@ def render(episode: str, cfg_path: str = DEFAULT_CFG, skip_lama: bool = False):
                         if os.path.basename(d).isdigit())
 
     if not skip_lama:
-        lama = make_lama(cfg)
+        lama = lama or make_lama(cfg)
         for d in tqdm(frame_dirs, desc=f"LaMa {episode}"):
             img = cv2.imread(os.path.join(d, "rgb.png"))
             mask = cv2.imread(os.path.join(d, "mask_arm.png"), cv2.IMREAD_GRAYSCALE)

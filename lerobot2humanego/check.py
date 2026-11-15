@@ -42,6 +42,29 @@ def _anchor_uv(T_anc_w: np.ndarray, c2w: np.ndarray, K: np.ndarray):
     return u / (2 * K[0, 2]), v / (2 * K[1, 2]), u, v
 
 
+def _token_key(dbg: dict, k: str) -> str:
+    """Pose used for the object token (convert_debug.npz from before `_T_token` only has `_T_latched`)."""
+    return f"{k}_T_token" if f"{k}_T_token" in dbg else f"{k}_T_latched"
+
+
+def _mano_in_detector_box(dbg: dict, hand_index: int, margin: float = 20.0):
+    """Fraction of MANO joints (cam0, projected with the source K + distortion) inside the delivered
+    cam0 detector box. Catches mirrored images and wrong intrinsics. None if no boxes were delivered."""
+    if "det_bbox_src" not in dbg:
+        return None
+    hits = []
+    for t in np.where(dbg["valid"] & ~np.isnan(dbg["det_bbox_src"][:, 0]))[0]:
+        J = dbg["joints_w"][t]
+        w2c = np.linalg.inv(dbg["c2w"][t])
+        Jc = (w2c[:3, :3] @ J.T).T + w2c[:3, 3]
+        uv, _ = cv2.projectPoints(Jc.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), dbg["K_src"], dbg["dist_src"])
+        uv = uv.reshape(-1, 2)
+        x0, y0, x1, y1 = dbg["det_bbox_src"][t]
+        hits.append(np.mean((uv[:, 0] > x0 - margin) & (uv[:, 0] < x1 + margin)
+                            & (uv[:, 1] > y0 - margin) & (uv[:, 1] < y1 + margin)))
+    return float(np.mean(hits)) if hits else None
+
+
 def draw_overlay(img, t, dbg, K, objs, anchor_key):
     c2w = dbg["c2w"][t]
     J = dbg["joints_w"][t]
@@ -60,14 +83,16 @@ def draw_overlay(img, t, dbg, K, objs, anchor_key):
                 cv2.line(img, tuple(uv[0].astype(int)), tuple(uv[i + 1].astype(int)), col, 2)
     edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
     for k in objs:
-        for key, col in [(f"{k}_T_delivered", (0, 0, 255)), (f"{k}_T_latched", (0, 255, 0))]:
+        for key, col in [(f"{k}_T_delivered", (0, 0, 255)), (_token_key(dbg, k), (0, 255, 0))]:
             Tw = dbg[key][t]
+            if np.isnan(Tw).any():
+                continue
             cw = (Tw[:3, :3] @ dbg[f"{k}_corners_obj"].T).T + Tw[:3, 3]
             uv, vis = project(cw, c2w, K)
             for a, b in edges:
                 if vis[a] and vis[b]:
                     cv2.line(img, tuple(uv[a].astype(int)), tuple(uv[b].astype(int)), col, 1)
-    _, _, u, v = _anchor_uv(dbg[f"{anchor_key}_T_latched"][t], c2w, K)
+    _, _, u, v = _anchor_uv(dbg[_token_key(dbg, anchor_key)][t], c2w, K)
     cv2.drawMarker(img, (int(u), int(v)), (255, 0, 255), cv2.MARKER_CROSS, 14, 2)
     cv2.putText(img, f"{int(dbg['frame_idx'][t]):05d} g={int(dbg['grasp'][t])}", (8, 20),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
@@ -92,37 +117,52 @@ def check(episode: str, cfg_path: str = DEFAULT_CFG, frames=None):
     # --- Action 1: midpoint-wrist distance, axis stability ---
     wrist = dbg["joints_w"][:, cfg.joint_wrist]
     mid = dbg["hand_pose"][:, :3, 3]
-    d_mw = np.linalg.norm(mid[vi] - wrist[vi], axis=1)
-    rep["midpoint_to_wrist_m"] = {"min": float(d_mw.min()), "median": float(np.median(d_mw)), "max": float(d_mw.max())}
-    steps = [_rot_angle_deg(dbg["hand_pose"][a, :3, :3], dbg["hand_pose"][b, :3, :3])
-             for a, b in zip(vi[:-1], vi[1:]) if b == a + 1]
-    rep["hand_rot_step_deg"] = {"median": float(np.median(steps)), "max": float(np.max(steps))}
+    rep["midpoint_to_wrist_m"] = rep["hand_rot_step_deg"] = rep["eef_vs_mano_wrist_m_max"] = None
+    if len(vi):
+        d_mw = np.linalg.norm(mid[vi] - wrist[vi], axis=1)
+        rep["midpoint_to_wrist_m"] = {"min": float(d_mw.min()), "median": float(np.median(d_mw)),
+                                      "max": float(d_mw.max())}
+        steps = [_rot_angle_deg(dbg["hand_pose"][a, :3, :3], dbg["hand_pose"][b, :3, :3])
+                 for a, b in zip(vi[:-1], vi[1:]) if b == a + 1]
+        if steps:
+            rep["hand_rot_step_deg"] = {"median": float(np.median(steps)), "max": float(np.max(steps))}
 
-    # cross-check: delivered eef_pose wrist (cam0) == MANO wrist (cam0)
-    eef_t = dbg["eef_pose"][:, cfg.hand_index, :3]
-    w_c = np.stack([(np.linalg.inv(dbg["c2w"][t]) @ np.append(wrist[t], 1))[:3] if valid[t] else np.full(3, np.nan)
-                    for t in range(T)])
-    rep["eef_vs_mano_wrist_m_max"] = float(np.nanmax(np.linalg.norm(eef_t[vi] - w_c[vi], axis=1)))
+        # cross-check: delivered eef_pose wrist (cam0) == MANO wrist (cam0)
+        eef_t = dbg["eef_pose"][:, cfg.hand_index, :3]
+        w_c = np.stack([(np.linalg.inv(dbg["c2w"][t]) @ np.append(wrist[t], 1))[:3] if valid[t]
+                        else np.full(3, np.nan) for t in range(T)])
+        rep["eef_vs_mano_wrist_m_max"] = float(np.nanmax(np.linalg.norm(eef_t[vi] - w_c[vi], axis=1)))
+    rep["mano_in_detector_box"] = _mano_in_detector_box(dbg, cfg.hand_index)
 
     # --- Action 2: grasp ---
     g = dbg["grasp"]
     edges = np.where(np.diff(g) != 0)[0] + 1
     rep["grasp_edges"] = [(int(dbg["frame_idx"][e]), int(g[e])) for e in edges]
-    rep["tip_dist_m"] = {"min": float(np.nanmin(dbg["tip_dist"])), "max": float(np.nanmax(dbg["tip_dist"]))}
+    rep["tip_dist_m"] = ({"min": float(np.nanmin(dbg["tip_dist"])), "max": float(np.nanmax(dbg["tip_dist"]))}
+                         if len(vi) else None)
 
     # --- Action 3: latching vs delivered ---
     for k in objs:
         dl = dbg[f"{k}_T_delivered"][:, :3, 3]
         lt = dbg[f"{k}_T_latched"][:, :3, 3]
         err = np.linalg.norm(dl - lt, axis=1)
-        rep[f"{k}_latched_vs_delivered_m"] = {"median": float(np.median(err)), "p90": float(np.percentile(err, 90)),
-                                             "max": float(err.max())}
+        rep[f"{k}_latched_vs_delivered_m"] = {"median": float(np.nanmedian(err)),
+                                             "p90": float(np.nanpercentile(err, 90)), "max": float(np.nanmax(err))}
         rep[f"{k}_dynamic_frames"] = int(dbg[f"{k}_is_dynamic"].sum())
-        rep[f"{k}_delivered_travel_m"] = float(np.linalg.norm(dl - dl[0], axis=1).max())
+        d0 = dl[np.argmax(~np.isnan(dl[:, 0]))]
+        rep[f"{k}_delivered_travel_m"] = float(np.nanmax(np.linalg.norm(dl - d0, axis=1)))
+        # token pose: missing delivered frames that were filled, and frame-to-frame rotation jumps
+        tok = dbg[_token_key(dbg, k)]
+        rep[f"{k}_missing_delivered_frames"] = int(np.isnan(dbg[f"{k}_T_delivered"][:, 0, 0]).sum())
+        rot = [_rot_angle_deg(tok[t, :3, :3], tok[t + 1, :3, :3]) for t in range(T - 1)]
+        rep[f"{k}_token_rot_step_deg_max"] = float(np.max(rot)) if rot else 0.0
+        if f"{k}_dims" in dbg:
+            rep[f"{k}_dims_m"] = np.sort(dbg[f"{k}_dims"]).tolist()
 
     # --- Action 5: anchor_uv inside the image / near the projected anchor ---
-    uvs = np.array([_anchor_uv(dbg[f"{anchor}_T_latched"][t], dbg["c2w"][t], K)[:2] for t in range(T)])
-    uv_true = np.array([_anchor_uv(dbg[f"{anchor}_T_latched"][t], dbg["c2w"][t], K)[2:] for t in range(T)])
+    ak = _token_key(dbg, anchor)
+    uvs = np.array([_anchor_uv(dbg[ak][t], dbg["c2w"][t], K)[:2] for t in range(T)])
+    uv_true = np.array([_anchor_uv(dbg[ak][t], dbg["c2w"][t], K)[2:] for t in range(T)])
     uv_true /= np.array([cfg.out_w, cfg.out_h])
     rep["anchor_uv"] = {"min": uvs.min(0).tolist(), "max": uvs.max(0).tolist(),
                         "offset_vs_true_max": np.abs(uvs - uv_true).max(0).tolist()}
@@ -155,6 +195,9 @@ def check(episode: str, cfg_path: str = DEFAULT_CFG, frames=None):
     for k in objs:
         ax[1].plot(fi, np.linalg.norm(dbg[f"{k}_T_latched"][:, :3, 3] - dbg[f"{k}_T_delivered"][:, :3, 3], axis=1),
                    label=f"{k} |latched - delivered| (m)")
+        if _token_key(dbg, k) != f"{k}_T_latched":
+            ax[1].plot(fi, np.linalg.norm(dbg[_token_key(dbg, k)][:, :3, 3] - dbg[f"{k}_T_delivered"][:, :3, 3], axis=1),
+                       ls="--", label=f"{k} |token - delivered| (m)")
         ax[1].plot(fi, dbg[f"{k}_is_dynamic"] * 0.02, ls=":", label=f"{k} is_dynamic x0.02")
     ax[1].plot(fi, dbg["finished"] * 0.03, label="is_finished x0.03")
     ax[1].legend(loc="upper right")
