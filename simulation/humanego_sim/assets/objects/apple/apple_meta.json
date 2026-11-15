@@ -1,0 +1,16 @@
+{
+ "extents": [
+  0.0808,
+  0.0879,
+  0.08
+ ],
+ "scale_from_source": 0.9406,
+ "rgba": [
+  0.455,
+  0.16,
+  0.141,
+  1.0
+ ],
+ "hull_volume_m3": 0.0002632697303610571,
+ "source": "af7ec7fab1a8a749e32dfd1fb787f921744f2f7ffdc4c4a7eb5e7fcdb5c75e9d.ply"
+}

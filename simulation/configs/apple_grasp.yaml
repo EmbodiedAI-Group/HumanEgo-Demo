@@ -1,0 +1,59 @@
+# =============================================================================
+# HumanEgo simulation — apple_grasp: pick the apple and put it into the metal box
+# =============================================================================
+# Everything not set here comes from serve_bread.yaml (rig calibration, camera, controller).
+# Object roles reuse the serve_bread body names:
+#   "bread_right" = the object the hand grasps (the apple)
+#   "plate"       = the place target (the metal box)
+# The policy's object keys follow the apple_grasp training data (lerobot2humanego/cfg/apple_grasp.yaml):
+#   obj1 = metal box = ANCHOR (static fixture), obj2 = apple
+# serve_bread is the other way round (obj1 = bread = anchor, obj2 = plate).
+# =============================================================================
+base: serve_bread.yaml
+
+task: apple_grasp
+mode: single               # one right arm: the apple data has a single right hand
+
+policy:
+  ckpt: ./runs/apple_grasp/HumanEgo/latest.pt   # config.json + dataset_stats.json sit next to it
+
+# Layout matched to the training data in the camera frame (camera fixed, so only the object
+# placement and the arm's start pose can move). Medians of the first frame of 40 training episodes,
+# camera frame (x right, y down, z depth):
+#   apple (-0.117, 0.165, 0.547)  box (-0.287, 0.240, 0.420)  hand (0.246, 0.148, 0.507)
+# Each object sits where the camera ray through its training position meets the table:
+#   apple -> world (0.290, 0.101), camera (-0.101, 0.142, 0.470)
+#   box   -> world (0.174, 0.261), camera (-0.261, 0.218, 0.382)
+scene:
+  single:
+    plate: [0.174, 0.291, 0.0]                  # box centre (+3 cm in y: clear of the apple) [x, y, yaw]; yaw 0 = long side along x (forward)
+    bread: {type: apple, pose: [0.290, 0.101, 0.0]}
+
+rig:
+  # right-arm start pose: the real start orientation, moved (IK) so the EE sits at the training
+  # hand's first-frame camera position (0.246, 0.148, 0.507); real start EE is (0.390, -0.101, 0.510)
+  initial_joints:
+    right: [-0.475, 2.843, 0.865, -0.193, -1.03, -2.322]
+
+target:                    # the metal box, built from primitives in scene.py
+  size: [0.294, 0.208, 0.064]   # outer [x, y, z] m (real box 20.8 x 29.4 x 6.4 cm)
+  wall: 0.004
+  mass: 0.5                # kg (assumed)
+  rgba: [0.30, 0.30, 0.32, 1.0]
+
+physics:
+  bread_model: rigid       # a rigid apple; no soft-bread flex
+  finger_adhesion: 0.0     # the rigid-bread grip proxy is off: the apple is held by friction only
+  bread_mass: {apple: 0.100}
+  bread_friction: [0.8, 0.01, 0.002]   # sliding, torsional, rolling: rolling friction keeps the
+  bread_condim: 6                       # near-spherical hull from rolling away (an apple stays put)
+  bread_solref: [0.004, 1.0]
+
+perception:
+  # which object is the policy's anchor (obj1): "grasp" (serve_bread: the bread) or "target" (the box)
+  anchor_role: target
+  # training data never latches the anchor (DatasetGen.py:470, lerobot2humanego latch.py): do the same
+  latch_skip_anchor: true
+  # DBSCAN radius for the anchor's lifted contour keypoints (released value 0.06 m, sized for bread):
+  # the box's contour keypoints are up to ~7 cm apart
+  anchor_cluster_eps_m: 0.12

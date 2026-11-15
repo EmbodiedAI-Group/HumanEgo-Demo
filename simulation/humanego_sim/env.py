@@ -33,6 +33,10 @@ def load_config(path: Optional[str] = None, overrides: Optional[dict] = None) ->
     path = path or os.path.join(SIM_ROOT, "configs", "serve_bread.yaml")
     with open(path) as f:
         cfg = yaml.safe_load(f)
+    # `base: other.yaml` (relative to this file): start from that config and apply this one on top
+    if cfg.get("base"):
+        with open(os.path.join(os.path.dirname(os.path.abspath(path)), cfg.pop("base"))) as f:
+            cfg = deep_update(yaml.safe_load(f), cfg)
     # per-robot calibration (e.g. a different gripper's tool pitch) sits between the defaults
     # and explicit overrides
     robot = (overrides or {}).get("robot", cfg.get("robot"))
@@ -139,6 +143,9 @@ class ServeBreadSim:
         """Real-rig start pose; with rig.mirror_left_start the left arm starts at the exact mirror of
         the right arm (the real rig's left start pose is not symmetric, which costs it success)."""
         r = self.robot
+        override = (self.cfg["rig"].get("initial_joints") or {}).get(side)
+        if override is not None:              # task-specific start pose (configs/apple_grasp.yaml)
+            return list(override)
         if side == "left" and self.cfg["rig"].get("mirror_left_start") and r.mirror_sign:
             return [a * b for a, b in zip(r.mirror_sign, r.initial_joints["right"])]
         return r.initial_joints[side]

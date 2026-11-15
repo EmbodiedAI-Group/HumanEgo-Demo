@@ -97,6 +97,14 @@ class EpisodeRunner:
         self.cc = cc
         self.T_align = T_ALIGN_ARIA
         self.anchor_key = "obj1"
+        # object roles of the policy's keys. serve_bread: obj1 = bread (grasped, anchor), obj2 = plate (target).
+        # apple_grasp (perception.anchor_role: target): obj1 = box (target, anchor), obj2 = apple (grasped).
+        pcfg = cfg.get("perception", {}) or {}
+        anchor_is_target = pcfg.get("anchor_role", "grasp") == "target"
+        self.grasp_key = "obj2" if anchor_is_target else "obj1"
+        self.target_key = "obj1" if anchor_is_target else "obj2"
+        # the training data never latches the anchor; the released inference loop does (serve_bread default)
+        self.latch_skip_anchor = bool(pcfg.get("latch_skip_anchor", False))
         self.forced_lift_height = float(cc.get("forced_lift_height", 0.05))
         self.forced_lift_frames = int(cc.get("forced_lift_frames", 15))
         self.forced_lift_ramp = max(1, int(cc.get("forced_lift_ramp_frames", 5)))
@@ -154,7 +162,7 @@ class EpisodeRunner:
                 T, kl = mirror_pose(T), kl * np.array([-1.0, 1.0, 1.0])
             pc = (T[:3, :3] @ kl.T).T + T[:3, 3]
             pts[key] = (Tcw[:3, :3] @ pc.T).T + Tcw[:3, 3]
-        b = pts.get(self.anchor_key)
+        b = pts.get(self.grasp_key)
         if b is not None and len(b) >= 3:
             c = b.mean(0)
             # centre height: the contour keypoints lie on the visible upper surface, so their mean sits
@@ -169,7 +177,7 @@ class EpisodeRunner:
             w = np.array([-a[1], a[0], 0.0])
             out["bread"] = {"c": c.tolist(), "a": a.tolist(), "half_len": float(np.abs(xy @ a2).max()),
                             "half_wid": float(np.abs(xy @ w[:2]).max())}
-            plate = pts.get("obj2")
+            plate = pts.get(self.target_key)
             # place height: bread centre height on the table + the plate's floor (rim keypoints - 1.35 cm)
             floor = float(plate[:, 2].mean()) - 0.0135 if plate is not None else 0.0085
             out["place_z"] = float(c[2]) + max(floor, 0.0)
@@ -207,6 +215,8 @@ class EpisodeRunner:
             ctx.forced_lift_anchor_p_base = arm.get_p()[:3].copy()
             best, bd = None, float("inf")
             for ok, To in so.dynamic_obj_poses.items():
+                if self.latch_skip_anchor and ok == self.anchor_key:
+                    continue
                 dd = float(np.linalg.norm(Tv[:3, 3] - To[:3, 3]))
                 if dd < bd:
                     best, bd = ok, dd
@@ -228,7 +238,7 @@ class EpisodeRunner:
                 ctx.grasp_start_time = t
             if t - ctx.grasp_start_time >= float(self.cc.get("idle_time_limit", 3.0)):
                 for ok, To in so.dynamic_obj_poses.items():
-                    if ok == self.anchor_key:
+                    if ok != self.target_key:          # the hand idles over the place target
                         continue
                     if float(np.linalg.norm(Tv[:3, 3] - To[:3, 3])) < float(self.cc.get("idle_dist_threshold", 0.05)):
                         ctx.is_done = True
@@ -531,6 +541,8 @@ class EpisodeRunner:
         """Success = the bread was released and rests on the plate: its centre is over the plate and
         no part of it touches the table (the plate's floor sits 8.5 mm above the table top)."""
         env = self.env
+        if env.meta["objects"]["plate"].get("kind") == "metal_box":
+            return self._evaluate_box(ctxs)
         Tp = env.body_T_world("plate")
         R_plate = env.meta["objects"]["plate"]["R"]
         out = {}
@@ -544,6 +556,30 @@ class EpisodeRunner:
                       "lowest_z": round(low, 4),
                       "success_strict": bool(dxy < R_plate - 0.02 and 0.004 < Tb[2, 3] < 0.12 and released),
                       "bread_z": round(float(Tb[2, 3]), 4), "grasped": bool(ctx.hand["has_ever_grasped"]),
+                      "bread_max_z": round(getattr(self, "_bread_max_z", {}).get(s, 0.0), 4),
+                      "done_reason": ctx.done_reason or "timeout"}
+        return out
+
+    def _evaluate_box(self, ctxs: Dict[str, SideCtx]) -> Dict[str, dict]:
+        """apple_grasp: success = the apple was released and rests inside the box: its centre is within
+        the box's inner footprint and its lowest point is above the box floor, below the rim + 3 cm."""
+        env = self.env
+        bm = env.meta["objects"]["plate"]
+        L, W, H = bm["size"]
+        tw = bm["wall"]
+        Tp = env.body_T_world("plate")
+        out = {}
+        for s, ctx in ctxs.items():
+            Tb = env.body_T_world(f"bread_{s}")
+            p_box = np.linalg.inv(Tp) @ Tb[:, 3]                      # apple centre in the box frame
+            inside = abs(p_box[0]) < L / 2 - tw and abs(p_box[1]) < W / 2 - tw
+            low = env.object_lowest_z(f"bread_{s}") - Tp[2, 3]          # above the box bottom
+            in_box = inside and low > 0.5 * tw and p_box[2] < H + 0.03
+            released = not env.arms[s].gripper_cmd_closed()
+            dxy = float(np.linalg.norm(Tb[:2, 3] - Tp[:2, 3]))
+            out[s] = {"success": bool(in_box and released), "dist_to_plate_center": round(dxy, 4),
+                      "apple_in_box_frame": np.round(p_box[:3], 4).tolist(), "lowest_z": round(float(low), 4),
+                      "grasped": bool(ctx.hand["has_ever_grasped"]),
                       "bread_max_z": round(getattr(self, "_bread_max_z", {}).get(s, 0.0), 4),
                       "done_reason": ctx.done_reason or "timeout"}
         return out

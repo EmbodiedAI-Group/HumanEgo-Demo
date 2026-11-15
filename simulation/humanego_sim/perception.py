@@ -212,6 +212,9 @@ class SimPerception:
             b = mn.blob(obj1.shape, table_rows=int(0.3 * self.env.H), anchors=list(gt.values()))
             if b is not None:
                 obj1 = cv2.bitwise_or(obj1, b)
+        if (self.env.cfg.get("perception", {}) or {}).get("anchor_role", "grasp") == "target":
+            # apple_grasp: the anchor obj1 is the place target (the box), obj2 the grasped object (the apple)
+            return {"obj1": gt["plate"], "obj2": obj1}
         return {"obj1": obj1, "obj2": gt["plate"]}
 
     def detect_masks(self) -> Dict[str, np.ndarray]:
@@ -314,7 +317,10 @@ class SimPerception:
                 need_split = bimanual and ((not shared_context) or k == self.anchor_key)
                 mask = split_mask_by_x(full, split_x)[side] if need_split else full
                 k3d, k2d = self._process_mask_to_3d(mask, depth_list, self.K)
-                k3d = postprocess_kpts_3d(k3d)
+                # DBSCAN radius 6 cm (released value) is sized for breads; a large anchor such as the
+                # 29 cm apple_grasp box has contour keypoints ~7 cm apart and would be split into clusters
+                eps = (self.env.cfg.get("perception", {}) or {}).get("anchor_cluster_eps_m") if k == self.anchor_key else None
+                k3d = postprocess_kpts_3d(k3d, cluster_eps_m=float(eps)) if eps else postprocess_kpts_3d(k3d)
                 if is_flip and len(k3d) > 0:
                     k3d = k3d.copy()
                     k3d[:, 0] = -k3d[:, 0]

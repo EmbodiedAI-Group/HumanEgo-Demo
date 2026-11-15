@@ -175,7 +175,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     geo = rig_geometry(cfg, sides)
 
     spec = mujoco.MjSpec()
-    spec.modelname = f"humanego_serve_bread_{robot.name}_{mode}"
+    spec.modelname = f"humanego_{cfg.get('task', 'serve_bread')}_{robot.name}_{mode}"
     spec.modelfiledir = ASSETS          # relative asset paths resolve from the assets root
     spec.compiler.degree = False
     spec.compiler.autolimits = True
@@ -232,16 +232,20 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     kinds = sorted({b["type"] for b in breads.values()})
     bread_vis = {}
     for obj in kinds:
-        t = spec.add_texture()
-        t.name = f"{obj}_tex"
-        t.type = mujoco.mjtTexture.mjTEXTURE_2D
-        t.file = f"objects/{obj}/{obj}.png"
+        d = os.path.join(ASSETS, "objects", obj)
         mm = spec.add_material()
         mm.name = f"{obj}_mat"
-        mm.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = f"{obj}_tex"
+        if os.path.exists(os.path.join(d, f"{obj}.png")):
+            t = spec.add_texture()
+            t.name = f"{obj}_tex"
+            t.type = mujoco.mjtTexture.mjTEXTURE_2D
+            t.file = f"objects/{obj}/{obj}.png"
+            mm.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = f"{obj}_tex"
+        else:                          # untextured asset (apple: flat mean colour of the delivered mesh)
+            with open(os.path.join(d, f"{obj}_meta.json")) as f:
+                mm.rgba = json.load(f)["rgba"]
         mm.specular = 0.35             # glossy egg wash
         mm.shininess = 0.45
-        d = os.path.join(ASSETS, "objects", obj)
         if soft:
             import trimesh
             surf = phys.get("soft", {}).get("surface", "coarse")
@@ -271,16 +275,18 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
                     if sc != 1.0:
                         mc.scale = [sc, sc, sc]
 
-    with open(os.path.join(ASSETS, "objects", "plate", "plate_meta.json")) as f:
-        pm = json.load(f)
-    me = spec.add_mesh()
-    me.name = "plate_vis"
-    me.file = "objects/plate/plate.obj"
+    box_cfg = cfg.get("target") if cfg.get("task") == "apple_grasp" else None
+    if box_cfg is None:
+        with open(os.path.join(ASSETS, "objects", "plate", "plate_meta.json")) as f:
+            pm = json.load(f)
+        me = spec.add_mesh()
+        me.name = "plate_vis"
+        me.file = "objects/plate/plate.obj"
     mm = spec.add_material()
     mm.name = "plate_mat"
-    mm.rgba = pm["rgba"]
-    mm.specular = 0.25
-    mm.shininess = 0.35
+    mm.rgba = pm["rgba"] if box_cfg is None else list(box_cfg["rgba"])
+    mm.specular = 0.25 if box_cfg is None else 0.5
+    mm.shininess = 0.35 if box_cfg is None else 0.6
 
     wb = spec.worldbody
 
@@ -469,7 +475,6 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         if scl != 1.0:
             obj_meta[f"bread_{s}"]["scale"] = scl
 
-    # plate: visual lathe mesh + primitive collision (flat well + tilted rim ring)
     px, py, pyaw = plate_pose
     pb = wb.add_body()
     pb.name = "plate"
@@ -477,6 +482,32 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     pb.quat = yaw_quat(pyaw)
     fj = pb.add_freejoint()
     fj.name = "plate_free"
+    if box_cfg is not None:
+        # apple_grasp: the place target is an open metal box (body keeps the name "plate" = place
+        # target, so reset / intro / logging stay shared). Floor + four walls, body origin at the
+        # bottom centre; size = outer [length along x, width along y, height].
+        L, W, H = [float(v) for v in box_cfg["size"]]
+        tw = float(box_cfg.get("wall", 0.004))
+        parts = [("floor", [L / 2, W / 2, tw / 2], [0, 0, tw / 2]),
+                 ("wall_xp", [tw / 2, W / 2, H / 2], [L / 2 - tw / 2, 0, H / 2]),
+                 ("wall_xn", [tw / 2, W / 2, H / 2], [-L / 2 + tw / 2, 0, H / 2]),
+                 ("wall_yp", [L / 2 - tw, tw / 2, H / 2], [0, W / 2 - tw / 2, H / 2]),
+                 ("wall_yn", [L / 2 - tw, tw / 2, H / 2], [0, -W / 2 + tw / 2, H / 2])]
+        vol = sum(8 * np.prod(sz) for _, sz, _ in parts)
+        for nm, sz, pos in parts:
+            g = pb.add_geom()
+            g.name = f"plate_{nm}"
+            g.type = mujoco.mjtGeom.mjGEOM_BOX
+            g.size = sz
+            g.pos = pos
+            g.material = "plate_mat"
+            g.group = G_OBJECT        # visible and colliding (segmentation picks up every geom of the body)
+            g.density = float(box_cfg.get("mass", 0.5)) / vol
+            g.friction = [0.6, 0.005, 0.0001]
+        obj_meta["plate"] = {"kind": "metal_box", "size": [L, W, H], "wall": tw}
+        return _write_scene(spec, robot, cam, mode, sides, geo, obj_meta, out_name)
+
+    # plate: visual lathe mesh + primitive collision (flat well + tilted rim ring)
     g = pb.add_geom()
     g.name = "plate_vis"
     g.type = mujoco.mjtGeom.mjGEOM_MESH
@@ -516,7 +547,10 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
         if gg.name.startswith("plate_well") or gg.name.startswith("plate_rim"):
             gg.density = float(phys.get("plate_mass", 0.45)) / plate_vol
     obj_meta["plate"] = {"kind": "plate", "R": Rr, "H": H}
+    return _write_scene(spec, robot, cam, mode, sides, geo, obj_meta, out_name)
 
+
+def _write_scene(spec, robot, cam, mode, sides, geo, obj_meta, out_name):
     # ---------------- write ----------------
     os.makedirs(os.path.join(ASSETS, "scenes"), exist_ok=True)
     model = spec.compile()                        # validate before writing
@@ -524,7 +558,7 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     if out_name is None:
         import hashlib
         h = hashlib.sha1(xml.encode()).hexdigest()[:10]
-        out_name = f"serve_bread_{robot.name}_{mode}_{h}.xml"
+        out_name = f"{spec.modelname.removeprefix('humanego_')}_{h}.xml"   # <task>_<robot>_<mode>_<hash>.xml
     xml_path = os.path.join(ASSETS, out_name)   # sits at the assets root -> relative asset paths
     if not os.path.exists(xml_path):
         tmp = f"{xml_path}.{os.getpid()}.tmp"
