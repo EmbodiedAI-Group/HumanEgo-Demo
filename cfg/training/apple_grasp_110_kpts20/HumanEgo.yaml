@@ -1,10 +1,10 @@
-# HumanEgo training config for the `apple_grasp` task (102-episode delivery, 20261104).
-# Sessions: ./data/apple_grasp/ego_stereo/episode_XXXXXX (97 kept by QC, written by lerobot2humanego/batch.py).
-# Cross-session split (resolve_data_sources): episode_000000 = eval, the other 96 = train.
+# HumanEgo training config for `apple_grasp_110_kpts20`: same 110-episode delivery and binary grasp (9 cm) as apple_grasp_110,
+# object render points = 20 mask-contour points (lerobot2humanego/cfg/apple_grasp_110_kpts20.yaml).
+# Sessions: ./data/apple_grasp_110_kpts20/ego_stereo/episode_XXXXXX; episode_000000 = eval, the other 109 = train.
 
 # ---- Optimization & Schedule ----
 epochs: 400
-batch_size: 32
+batch_size: 128
 lr: 1.0e-4
 weight_decay: 1.0e-2
 grad_clip: 1.0
@@ -47,9 +47,9 @@ single_hand: True
 single_hand_side: "right"
 hand_tracking_method: "aria_mps"
 data_sources:
-  ego_stereo: 96
+  ego_stereo: 109
 eval_source: "ego_stereo"
-num_workers: 8
+num_workers: 16
 
 # ---- Paradigm Ablations ----
 pred_horizon: 50

@@ -66,6 +66,12 @@ CAMERAS: Dict[str, CameraSpec] = {
     "zed_mini": CameraSpec("zed_mini", "Stereolabs ZED Mini", 640, 480,
                            *(2 * [_crop_resize(700.0)]), 320.0, 240.0,
                            depth_noise_a=0.0010, depth_noise_b=0.0040, depth_min=0.10),
+    # The apple_grasp training camera (lerobot2humanego V1: the delivered cam0 1920x1080 K, plain cv2.resize to
+    # 640x480, non-isotropic): data/apple_grasp_110_kpts20/.../aria_cam_rgb.json. Same sensor noise as the D405.
+    # fx != fy and an off-centre principal point: scene.py renders it with MuJoCo's sensorsize / focalpixel.
+    "apple_train": CameraSpec("apple_train", "apple_grasp training camera (cam0 resized to 640x480)", 640, 480,
+                              225.36957188562496, 299.99951012306735, 314.10086975161084, 236.7008928197894,
+                              depth_noise_a=0.0003, depth_noise_b=0.0010, depth_min=0.07),
 }
 
 

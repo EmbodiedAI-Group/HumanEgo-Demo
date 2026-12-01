@@ -22,7 +22,7 @@ from .stats import fmt_rate
 _W = {}
 
 
-def _worker_init(cfg_overrides: dict, device: str, intro: bool = False):
+def _worker_init(cfg_overrides: dict, device: str, intro: bool = False, cfg_path: Optional[str] = None):
     os.environ.setdefault("MUJOCO_GL", "egl")
     # one thread per worker: OpenCV / torch / BLAS thread pools oversubscribe the CPU otherwise
     import cv2
@@ -38,7 +38,7 @@ def _worker_init(cfg_overrides: dict, device: str, intro: bool = False):
     warnings.filterwarnings("ignore")
     from .env import load_config
     from .runner import EpisodeRunner
-    cfg = load_config(None, cfg_overrides)
+    cfg = load_config(cfg_path, cfg_overrides)
     _W["runner"] = EpisodeRunner(cfg, device=device)
     _W["cfg"] = cfg
     _W["cfg_overrides"] = cfg_overrides
@@ -111,11 +111,11 @@ def _worker_run(job):
 def evaluate(cfg_overrides: Optional[dict] = None, n_episodes: int = 16, workers: int = 6, seed: int = 0,
              scenes: Optional[List[dict]] = None, difficulty: float = 1.0, device: str = "cuda",
              log_root: Optional[str] = None, verbose: bool = True, intro: bool = False,
-             log_images: bool = True) -> Dict:
+             log_images: bool = True, cfg_path: Optional[str] = None) -> Dict:
     from .env import load_config
     from .sampling import sample_scene
     cfg_overrides = cfg_overrides or {}
-    cfg = load_config(None, cfg_overrides)
+    cfg = load_config(cfg_path, cfg_overrides)
     rng = np.random.default_rng(seed)
     if scenes is None:
         scenes = [sample_scene(rng, cfg.get("mode", "bimanual"), difficulty) for _ in range(n_episodes)]
@@ -128,7 +128,7 @@ def evaluate(cfg_overrides: Optional[dict] = None, n_episodes: int = 16, workers
         os.environ[k] = "1"           # inherited by the spawned workers
     ctx = mp.get_context("spawn")
     with ctx.Pool(processes=min(workers, len(jobs)), initializer=_worker_init,
-                  initargs=(cfg_overrides, device, intro)) as pool:
+                  initargs=(cfg_overrides, device, intro, cfg_path)) as pool:
         results = list(pool.imap_unordered(_worker_run, jobs))
     results.sort(key=lambda r: r["idx"])
     stats = summarize(results)

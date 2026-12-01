@@ -144,7 +144,7 @@ class ServeBreadSim:
         the right arm (the real rig's left start pose is not symmetric, which costs it success)."""
         r = self.robot
         override = (self.cfg["rig"].get("initial_joints") or {}).get(side)
-        if override is not None:              # task-specific start pose (configs/apple_grasp.yaml)
+        if override is not None:              # task-specific start pose (configs/apple_grasp_110_kpts20.yaml)
             return list(override)
         if side == "left" and self.cfg["rig"].get("mirror_left_start") and r.mirror_sign:
             return [a * b for a, b in zip(r.mirror_sign, r.initial_joints["right"])]

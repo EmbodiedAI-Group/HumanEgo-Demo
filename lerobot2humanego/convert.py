@@ -24,6 +24,7 @@ import argparse
 import cv2
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation, Slerp
@@ -56,8 +57,12 @@ def _read_episode_table(df: pd.DataFrame, K: np.ndarray, calib: dict, objects: p
         "c2w": np.stack([deep(x) for x in df["observation.camera_pose"]]),             # [T,4,4] T_world_cam0
         "c2w_valid": df["observation.camera_pose_valid"].to_numpy().astype(bool),
         "mano": np.stack([deep(x) for x in df["observation.mano_joints"]]),            # [T,2,21,3] cam0
-        "mano_valid": np.stack([deep(x) for x in df["observation.mano_valid"]]),       # [T,2]
-        "eef_pose": np.stack([deep(x) for x in df["observation.eef_pose"]]),           # [T,2,7] QC only
+        # [T,2]; v2 deliveries: observation.mano_status (0 missing, 1 observed, 2 interpolated) > 0 is valid
+        "mano_valid": (np.stack([deep(x) for x in df["observation.mano_valid"]]) if "observation.mano_valid" in df
+                       else (np.stack([deep(x) for x in df["observation.mano_status"]]) > 0).astype(float)),
+        # [T,2,7] QC only; v2 deliveries have no eef_pose, observation.state holds the same wrist poses (cam0)
+        "eef_pose": np.stack([deep(x) for x in df["observation.eef_pose" if "observation.eef_pose" in df else "observation.state"]]
+                             ).reshape(len(df), 2, 7),
         "hands_json": df["ego.hands.json"].tolist(),                                   # cam0 detector boxes, QC only
         "K": K, "dist": np.array(calib.get("distortion", [0.0] * 8)[:8], dtype=np.float64),
         "src_w": int(calib["width"]), "src_h": int(calib["height"]),
@@ -73,13 +78,14 @@ def load_episode(src_root: str, episode: str, layout: str = "per_episode_dirs") 
     lerobot_dataset: one LeRobot dataset with one data/video file per episode (apple_grasp delivery)
         episode name = "episode_XXXXXX"; calibration under provenance/<episode>/meta/batch_input/
     """
+    data_parquet = None
     if layout == "per_episode_dirs":
         ds = os.path.join(src_root, "datasets", episode, "v3.0")
         df = pd.read_parquet(os.path.join(ds, "data", "chunk-000", "file-000.parquet"))
         calib_path = os.path.join(src_root, "sessions", episode, "calibration.json")
         objects = pd.read_parquet(os.path.join(ds, "meta", "ego_objects", "objects.parquet"))
         video = os.path.join(ds, "videos", "observation.images.cam0", "chunk-000", "file-000.mp4")
-    elif layout == "lerobot_dataset":
+    elif layout in ("lerobot_dataset", "lerobot_dataset_v2"):
         ep_idx = int(episode.split("_")[-1])
         meta = pd.read_parquet(os.path.join(src_root, "meta", "episodes", "chunk-000", "file-000.parquet"))
         row = meta[meta["episode_index"] == ep_idx].iloc[0]
@@ -88,8 +94,11 @@ def load_episode(src_root: str, episode: str, layout: str = "per_episode_dirs") 
             raise ValueError(f"{episode}: video does not start at t=0 (shared video files are not supported)")
         df = pd.read_parquet(os.path.join(
             src_root, "data", f"chunk-{int(row['data/chunk_index']):03d}", f"file-{int(row['data/file_index']):03d}.parquet"))
+        data_parquet = os.path.join(
+            src_root, "data", f"chunk-{int(row['data/chunk_index']):03d}", f"file-{int(row['data/file_index']):03d}.parquet")
         df = df[df["episode_index"] == ep_idx]
-        calib_path = os.path.join(src_root, "provenance", episode, "meta", "batch_input", "calibration.json")
+        calib_path = (os.path.join(src_root, "provenance", episode, "meta", "batch_input", "calibration.json")
+                      if layout == "lerobot_dataset" else None)
         objects = pd.read_parquet(os.path.join(src_root, "meta", "ego_objects", "objects.parquet"))
         objects = objects[objects["episode_index"] == ep_idx]
         video = os.path.join(src_root, "videos", "observation.images.cam0",
@@ -97,13 +106,23 @@ def load_episode(src_root: str, episode: str, layout: str = "per_episode_dirs") 
     else:
         raise ValueError(f"Unknown src_layout: {layout}")
 
-    with open(calib_path) as f:
-        calib = json.load(f)["intrinsics"]["cam0"]
+    if calib_path is None:
+        # v2: one calibration set in meta/ego_calibrations.json, selected per episode in meta/ego_episodes.parquet
+        eps = pd.read_parquet(os.path.join(src_root, "meta", "ego_episodes.parquet"))
+        key = eps[eps["episode_index"] == int(episode.split("_")[-1])].iloc[0]["calibration"]
+        with open(os.path.join(src_root, "meta", "ego_calibrations.json")) as f:
+            calib = json.load(f)["calibrations"][key]["cameras"]["cam0"]
+    else:
+        with open(calib_path) as f:
+            calib = json.load(f)["intrinsics"]["cam0"]
     K = np.array(calib["K"], dtype=np.float64).reshape(3, 3)
-    return _read_episode_table(df, K, calib, objects, video)
+    ep = _read_episode_table(df, K, calib, objects, video)
+    ep["data_parquet"] = data_parquet if layout in ("lerobot_dataset", "lerobot_dataset_v2") else None
+    ep["episode_index"] = int(episode.split("_")[-1])
+    return ep
 
 
-def list_episodes(src_root: str, layout: str) -> list:
+def list_episodes(src_root: str, layout: str) -> list:  # layout: per_episode_dirs | lerobot_dataset | lerobot_dataset_v2
     if layout == "per_episode_dirs":
         return sorted(os.listdir(os.path.join(src_root, "datasets")))
     meta = pd.read_parquet(os.path.join(src_root, "meta", "episodes", "chunk-000", "file-000.parquet"))
@@ -130,6 +149,11 @@ def object_tracks(obj_df: pd.DataFrame, object_id: str, frame_idx: np.ndarray) -
             corners_w[t] = deep(o.loc[f, "corners_world_m"])
     return {"T_world": T_world, "corners_world": corners_w, "valid": valid,
             "corners_obj": deep(o.loc[f0, "corners_object_m"]),
+            "first_valid": int(np.argmax(valid)),
+            # oriented delivered box in the object frame: centre, rotation (box -> object), half extents
+            "box_center": deep(o.loc[f0, "box_center_object_m"]),
+            "box_R": deep(o.loc[f0, "T_object_box"])[:3, :3],
+            "box_half": deep(o.loc[f0, "dimensions_m"]) / 2.0,
             "dims": deep(o.loc[f0, "dimensions_m"]),
             "origin": [o.loc[f, "origin"] if f in o.index else "missing" for f in frame_idx]}
 
@@ -270,8 +294,10 @@ def build_hand_poses(ep: dict, cfg) -> dict:
     grasp = np.zeros(T, dtype=np.int32)
     if valid.sum() >= 3:
         d_i = np.interp(np.arange(T), np.where(valid)[0], dist[valid])
-        g = (uniform_filter1d(d_i, size=cfg.grasp_smooth_win, mode="nearest") < cfg.grasp_threshold).astype(np.int32)
+        d_s = uniform_filter1d(d_i, size=cfg.grasp_smooth_win, mode="nearest")
+        g = _threshold_hysteresis(d_s, cfg.grasp_threshold, cfg.get("grasp_release_threshold", None))
         grasp = _suppress_flicker_binary(g, cfg.grasp_flicker_max_len)
+        grasp = _drop_short_grasps(grasp, int(cfg.get("grasp_min_len", 0)))
 
     poses = [None] * T
     for t in np.where(valid)[0]:
@@ -285,9 +311,46 @@ def build_hand_poses(ep: dict, cfg) -> dict:
         poses_raw[t] = P
 
     interpolated = fill_short_gaps(poses, valid, cfg.max_interp_gap)
-    grasp = np.where(np.array([p is None for p in poses]), 0, grasp)
+    no_pose = np.array([p is None for p in poses])
+    grasp = np.where(no_pose, 0, grasp)
+    if cfg.get("grasp_keep_longest", False):
+        # pick-and-place episodes hold one grasp: of several closed runs keep the longest (the others are a
+        # tracked-hand artefact at the start, or the hand relaxing after the release)
+        r = np.diff(np.r_[0, grasp, 0])
+        st, en = np.flatnonzero(r == 1), np.flatnonzero(r == -1)
+        if len(st) > 1:
+            k = int(np.argmax(en - st))
+            grasp = np.zeros_like(grasp)
+            grasp[st[k]:en[k]] = 1
     return {"poses": poses, "poses_raw": poses_raw, "valid": valid, "interpolated": interpolated,
             "grasp": grasp, "tip_dist": dist, "joints_w": joints_w}
+
+
+def _threshold_hysteresis(x: np.ndarray, close_below: float, release_above=None) -> np.ndarray:
+    """1 once x < close_below, back to 0 only when x > release_above (default close_below: a plain threshold).
+    Keeps a brief widening of the grasp (hand adjusting while carrying) from splitting one grasp in two."""
+    release_above = close_below if release_above is None else max(release_above, close_below)
+    out = np.zeros(len(x), dtype=np.int32)
+    state = 0
+    for t, v in enumerate(x):
+        if state == 0 and v < close_below:
+            state = 1
+        elif state == 1 and v > release_above:
+            state = 0
+        out[t] = state
+    return out
+
+
+def _drop_short_grasps(g: np.ndarray, min_len: int) -> np.ndarray:
+    """Remove closed runs shorter than min_len frames: the hand relaxing after the release (or closing on
+    the way to the object) dips under the threshold for a few frames; it is not a grasp."""
+    g = g.copy()
+    if min_len > 0:
+        r = np.diff(np.r_[0, g, 0])
+        for a, b in zip(np.flatnonzero(r == 1), np.flatnonzero(r == -1)):
+            if b - a < min_len:
+                g[a:b] = 0
+    return g
 
 
 def _suppress_flicker_binary(x: np.ndarray, max_len: int) -> np.ndarray:
@@ -343,6 +406,67 @@ def finished_flags(T: int, events: list, fallback_frames: int) -> np.ndarray:
     f = np.zeros(T, dtype=np.float32)
     f[start:] = 1.0
     return f
+
+
+# ==============================================================================
+# V3 (mask_contour): keypoints on the mask contour, rigid with the delivered object pose
+# ==============================================================================
+def read_object_mask(parquet: str, episode_index: int, object_id: str, frame_index: int,
+                     out_w: int, out_h: int) -> np.ndarray:
+    """Delivered SAM2 mask (cam0, binary PNG in the data parquet) of one frame, resized to the output
+    resolution (nearest). uint8 0/255."""
+    col = f"observation.images.cam0_{object_id}_mask"
+    tbl = pq.read_table(parquet, columns=["episode_index", "frame_index", col])
+    ei, fi = tbl["episode_index"].to_numpy(), tbl["frame_index"].to_numpy()
+    rows = np.flatnonzero((ei == episode_index) & (fi == frame_index))
+    if len(rows) == 0:
+        raise ValueError(f"no {col} row for episode {episode_index} frame {frame_index}")
+    img = cv2.imdecode(np.frombuffer(tbl[col][int(rows[0])].as_py()["bytes"], np.uint8), cv2.IMREAD_GRAYSCALE)
+    return cv2.resize(((img > 127) * 255).astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+
+
+def lift_pixels_to_box(uv: np.ndarray, K: np.ndarray, T_cam_obj: np.ndarray, box_center, box_R, box_half) -> np.ndarray:
+    """Object-frame 3D points for contour pixels `uv` (no depth in this delivery): each pixel ray is intersected
+    with the delivered oriented box and the point at the middle of the chord inside the box is taken (a silhouette
+    point of a convex object lies about half-way through it). A ray that just misses the box (mask slightly wider
+    than the box) uses its closest approach to the box centre, clamped into the box. The point stays on its ray,
+    so it projects back onto the same pixel in the frame it was taken from."""
+    T_obj_cam = np.linalg.inv(T_cam_obj)
+    o_obj = T_obj_cam[:3, 3]
+    rays = (T_obj_cam[:3, :3] @ (np.linalg.inv(K) @ np.c_[uv, np.ones(len(uv))].T)).T
+    o_b = box_R.T @ (o_obj - box_center)
+    out = []
+    for r in rays:
+        d_b = box_R.T @ r
+        t0, t1 = -np.inf, np.inf
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for a in range(3):
+                if abs(d_b[a]) < 1e-12:
+                    if abs(o_b[a]) > box_half[a]:
+                        t0, t1 = np.inf, -np.inf
+                    continue
+                ta, tb = (-box_half[a] - o_b[a]) / d_b[a], (box_half[a] - o_b[a]) / d_b[a]
+                t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+        if t0 <= t1 and t1 > 0:
+            p_b = o_b + 0.5 * (max(t0, 0.0) + t1) * d_b
+        else:
+            t = -(o_b @ d_b) / (d_b @ d_b)
+            p_b = np.clip(o_b + t * d_b, -box_half, box_half)
+        out.append(box_R @ p_b + box_center)
+    return np.array(out)
+
+
+def mask_contour_points(ep: dict, cfg, k: str, o: dict, K: np.ndarray, selector) -> np.ndarray:
+    """N contour points (cfg KptsSelector: 20) of object `k`, in the object frame, from its mask on the first frame
+    with a valid delivered pose. Same selector the simulation runs on its first-frame mask."""
+    t0 = o["first_valid"]
+    mask = read_object_mask(ep["data_parquet"], ep["episode_index"], cfg.objects[k], int(ep["frame_idx"][t0]),
+                            cfg.out_w, cfg.out_h)
+    uv = np.array(selector.select_points(mask), dtype=np.float64)
+    if len(uv) == 0:
+        raise ValueError(f"{k}: empty mask on frame {int(ep['frame_idx'][t0])}")
+    T_cam_obj = np.linalg.inv(ep["c2w"][t0]) @ o["T_world"][t0]
+    return lift_pixels_to_box(uv, K, T_cam_obj, o["box_center"], o["box_R"], o["box_half"])
 
 
 # ==============================================================================
@@ -414,16 +538,27 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
     world_transforms = {"cam0": ep["c2w"][0].tolist(),
                         "virtual_static_anchor": obj_static[cfg.anchor_key].tolist()}
 
-    # --- V3: corners follow the same pose as the object tokens ---
-    tracks = {k: np.zeros((T, 8, 2)) for k in objs}
-    vis = {k: np.zeros((T, 8)) for k in objs}
+    # --- V3: keypoints follow the same pose as the object tokens ---
+    # kpts_source: bbox_corners (8 projected box corners) | mask_contour (kpts_n points on the first-frame mask contour,
+    # as the simulation does: KptsSelector on the mask, rigid with the object afterwards)
+    kpts_source = cfg.get("kpts_source", "bbox_corners")
+    if kpts_source == "bbox_corners":
+        kpts_obj = {k: o["corners_obj"] for k, o in objs.items()}
+    elif kpts_source == "mask_contour":
+        from preprocess.KptsSelector import KeypointsSelectorEngine
+        selector = KeypointsSelectorEngine(os.path.join(REPO, cfg.get("kptsselector_cfg", "cfg/preprocess/base/KptsSelector.yaml")))
+        kpts_obj = {k: mask_contour_points(ep, cfg, k, o, K, selector) for k, o in objs.items()}
+    else:
+        raise ValueError(f"Unknown kpts_source: {kpts_source}")
+    tracks = {k: np.zeros((T, len(kpts_obj[k]), 2)) for k in objs}
+    vis = {k: np.zeros((T, len(kpts_obj[k]))) for k in objs}
     for t in range(T):
         for k, o in objs.items():
             Tw = obj_poses[t][k]
-            cw = (Tw[:3, :3] @ o["corners_obj"].T).T + Tw[:3, 3]
+            cw = (Tw[:3, :3] @ kpts_obj[k].T).T + Tw[:3, 3]
             uv, v = project(cw, ep["c2w"][t], K)
             tracks[k][t], vis[k][t] = uv, v
-    cotracker = {"timestamp": "", "info": "projected 3D bbox corners (lerobot2humanego, no CoTracker)"}
+    cotracker = {"timestamp": "", "info": f"projected object keypoints: {kpts_source} (lerobot2humanego, no CoTracker)"}
     for k in objs:
         # NaN (not null) so VisualKpts' np.isnan check skips points behind the camera
         cotracker[k] = {"tracks": tracks[k].tolist(),
@@ -459,7 +594,7 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
         for k, o in objs.items():
             Tw = obj_poses[t][k]
             objects_out[k] = {"T_obj_to_world": Tw.tolist(), "is_dynamic": bool(is_dyn[t][k])}
-            objects_kpts[k] = {"world": ((Tw[:3, :3] @ o["corners_obj"].T).T + Tw[:3, 3]).tolist()}
+            objects_kpts[k] = {"world": ((Tw[:3, :3] @ kpts_obj[k].T).T + Tw[:3, 3]).tolist()}
 
         img_keys = ["rgb", "rgb_WoArm", "rgb_WArmObjKpts", "rgb_WoArm_WArmObjKpts"]
         obs = {f"{n}_path": rel_repo(os.path.join(fdir, f"{n}.png")) for n in img_keys}
@@ -484,7 +619,7 @@ def convert(episode: str, cfg_path: str = DEFAULT_CFG, skip_frames: bool = False
             "w": cfg.out_w, "h": cfg.out_h, "fps": 30, "k": K.tolist(), "n_frames": T,
             "src_wh": [ep["src_w"], ep["src_h"]], "objects": dict(cfg.objects),
             "anchor_key": cfg.anchor_key, "hand_side": side,
-            "latch_events": events, "object_pose_source": obj_source,
+            "latch_events": events, "object_pose_source": obj_source, "kpts_source": kpts_source,
             "object_filled_frames": {k: int(v.sum()) for k, v in obj_filled.items()},
             "object_dims_m": {k: objs[k]["dims"].tolist() for k in objs},
             "finished_start": int(np.argmax(finished > 0)) if finished.any() else None}

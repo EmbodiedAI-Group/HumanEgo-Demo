@@ -1,0 +1,72 @@
+# =============================================================================
+# HumanEgo simulation — apple_grasp: pick the apple and put it into the metal box
+# Checkpoint: apple_grasp_110_kpts20 (20 mask-contour render points, as in the sim)
+# =============================================================================
+# Self-contained apart from serve_bread.yaml (rig calibration, camera, controller).
+# The apple at its delivered size (8.3 cm, 100 g), the arm from the serve_bread start pose.
+# Gripper: the policy predicts a grasp probability; the controller closes the gripper when any of the next
+# grasp_k_any steps exceeds grasp_threshold, and grasp_latch keeps it closed until the wrap-up (done or idle over
+# the box: halt, open, go home). Training label: fingertip distance < 9 cm.
+# The control / camera / policy values below are the best setting: 57/100 on seed 9002
+# (scripts/evaluate_apple.py, apple at training first-frame positions).
+#
+# Object roles reuse the serve_bread body names:
+#   "bread_right" = the object the hand grasps (the apple)
+#   "plate"       = the place target (the metal box)
+# The policy's object keys follow the apple_grasp training data (lerobot2humanego/cfg/apple_grasp.yaml):
+#   obj1 = metal box = ANCHOR (static fixture), obj2 = apple
+# serve_bread is the other way round (obj1 = bread = anchor, obj2 = plate).
+# =============================================================================
+base: serve_bread.yaml
+
+task: apple_grasp
+mode: single               # one right arm: the apple data has a single right hand
+camera: apple_train        # the training camera's K (cameras.py)
+
+policy:
+  ckpt: ./runs/rollout_ckpt_snapshots/apple110k_ep400/latest.pt   # epoch 400 of apple_grasp_110_kpts20 (config.json + dataset_stats.json beside it)
+
+# Layout: both objects moved towards the middle of the policy camera's image (the training-matched layout put the
+# box mostly outside the image). Box fully in view on the left, apple on its right, as in the training data
+# (training first frame, camera frame x right / y down / z depth: apple (-0.117, 0.165, 0.547), box (-0.287, 0.240, 0.420)).
+#   box   world (0.40, 0.10)  -> pixels x 109-324, y 219-426 of 640 x 480
+#   apple world (0.40, -0.14) -> pixel (429, 305)
+scene:
+  single:
+    plate: [0.40, 0.10, 0.0]                    # box centre [x, y, yaw]; yaw 0 = long side along x (forward)
+    bread: {type: apple, pose: [0.40, -0.14, 0.0]}
+
+rig:
+  initial_joints: null     # serve_bread start pose
+
+target:                    # the metal box, built from primitives in scene.py
+  size: [0.294, 0.208, 0.064]   # outer [x, y, z] m (real box 20.8 x 29.4 x 6.4 cm)
+  wall: 0.004
+  mass: 0.5                # kg (assumed)
+  rgba: [0.30, 0.30, 0.32, 1.0]
+
+physics:
+  bread_model: rigid       # a rigid apple; no soft-bread flex
+  finger_adhesion: 0.0     # the rigid-bread grip proxy is off: the apple is held by friction only
+  bread_mass: {apple: 0.100}
+  bread_friction: [0.8, 0.01, 0.002]   # sliding, torsional, rolling: rolling friction keeps the
+  bread_condim: 6                       # near-spherical hull from rolling away (an apple stays put)
+  bread_solref: [0.004, 1.0]
+
+perception:
+  # which object is the policy's anchor (obj1): "grasp" (serve_bread: the bread) or "target" (the box)
+  anchor_role: target
+  # training data never latches the anchor (DatasetGen.py:470, lerobot2humanego latch.py): do the same
+  latch_skip_anchor: true
+  # DBSCAN radius for the anchor's lifted contour keypoints (released value 0.06 m, sized for bread):
+  # the box's contour keypoints are up to ~7 cm apart
+  anchor_cluster_eps_m: 0.12
+
+control:                   # on top of serve_bread.yaml's control (grasp_latch, use_idle_done, done_threshold 0.99)
+  look_ahead_offset: 12    # execute step 12 of every 50-step chunk (serve_bread: 45)
+  step_stride: 1
+  should_grasp_method: any_first_k
+  grasp_k_any: 10          # close when any of the next 10 steps has grasp > grasp_threshold
+  grasp_threshold: 0.6
+  grasp_latch: true
+  tcp_offset: -0.03        # m along the approach axis

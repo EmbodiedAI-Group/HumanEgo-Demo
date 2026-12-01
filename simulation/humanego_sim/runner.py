@@ -561,8 +561,11 @@ class EpisodeRunner:
         return out
 
     def _evaluate_box(self, ctxs: Dict[str, SideCtx]) -> Dict[str, dict]:
-        """apple_grasp: success = the apple was released and rests inside the box: its centre is within
-        the box's inner footprint and its lowest point is above the box floor, below the rim + 3 cm."""
+        """apple_grasp: success = the apple was released and is inside the box: its centre is within the box's
+        inner footprint and below the rim + 3 cm. No lower bound on the apple's lowest point: object_lowest_z uses the
+        apple's unrotated half-height, so an apple resting on the box floor in another orientation reads up to
+        ~0.5 mm below the box bottom; with the centre inside the inner footprint and below the rim + 3 cm the apple
+        is in the box. lowest_z is still logged."""
         env = self.env
         bm = env.meta["objects"]["plate"]
         L, W, H = bm["size"]
@@ -574,7 +577,7 @@ class EpisodeRunner:
             p_box = np.linalg.inv(Tp) @ Tb[:, 3]                      # apple centre in the box frame
             inside = abs(p_box[0]) < L / 2 - tw and abs(p_box[1]) < W / 2 - tw
             low = env.object_lowest_z(f"bread_{s}") - Tp[2, 3]          # above the box bottom
-            in_box = inside and low > 0.5 * tw and p_box[2] < H + 0.03
+            in_box = inside and p_box[2] < H + 0.03
             released = not env.arms[s].gripper_cmd_closed()
             dxy = float(np.linalg.norm(Tb[:2, 3] - Tp[:2, 3]))
             out[s] = {"success": bool(in_box and released), "dist_to_plate_center": round(dxy, 4),

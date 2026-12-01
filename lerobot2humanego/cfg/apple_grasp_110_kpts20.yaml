@@ -1,0 +1,79 @@
+# ==============================================================================
+# apple_grasp_110_kpts20: same delivery as apple_grasp_110, object render points = 20 mask-contour points (sim-style)
+# ==============================================================================
+
+# --- Paths (relative to the HumanEgo repo root) ---
+src_root: "./data/legacy/dataset"   # 110-episode LeRobot v3.0 delivery (ego_calibrations.json, mano_status)
+src_layout: "lerobot_dataset_v2"  # per_episode_dirs | lerobot_dataset | lerobot_dataset_v2
+out_root: "./data/apple_grasp_110_kpts20/ego_stereo"     # data_root/<task>/<source_type>/<session>
+excluded_root: "./data/apple_grasp_110_kpts20/excluded"  # sessions removed by QC (outside the training search path)
+qc_root: "./data/apple_grasp_110_kpts20/qc"
+
+# --- Image (V1): direct resize, no crop / flip / undistortion ---
+out_w: 640
+out_h: 480
+
+# --- Hand frame (A2): MANO joint indices (meta/ego_training.json joint_order) ---
+# Aria MPS: 6 = THUMB_INTERMEDIATE (thumb MCP), 8 = INDEX_PROXIMAL (index MCP)
+hand_side: "right"
+hand_index: 1                 # hand_order = [left, right]
+joint_wrist: 0
+joint_thumb_base: 2           # thumb_mcp
+joint_thumb_tip: 4
+joint_index_base: 5           # index_mcp
+joint_index_tip: 8
+smooth_sg_window: 21          # same as AriaHands.yaml
+smooth_sg_polyorder: 2
+
+# --- Grasp (A3): thumb-tip / index-tip distance ---
+grasp_threshold: 0.09         # close: smoothed tip distance < 9 cm (holding the apple: 6-8 cm; open: 12-16 cm)
+grasp_min_len: 20              # drop closed runs < 20 frames (hand relaxing after release / closing en route)
+grasp_keep_longest: true      # one grasp per episode: keep the longest closed run
+grasp_release_threshold: 0.10 # hysteresis: reopen only above 10 cm, so a 9-10 cm wobble while carrying keeps the grasp
+grasp_smooth_win: 5
+grasp_flicker_max_len: 5
+
+# --- Hand gaps (A4) ---
+max_interp_gap: 10            # interpolate gaps of <= N frames in world frame; longer gaps stay empty
+
+# --- Objects (A5): obj1 is the anchor (static fixture), skipped by latching ---
+objects:
+  obj1: "metal_box_0"         # "metal tray", declared static by the delivery
+  obj2: "apple_0"
+anchor_key: "obj1"
+latch_max_dist: 0.20          # same as DatasetGen
+
+# Object token / bbox-corner source: latch (propagate with the hand, DatasetGen semantics) | delivered
+# delivered: per-frame T_world_object (apple ~90% observed). The anchor uses its first valid pose;
+# invalid apple frames are filled (interior: lerp + SLERP, head/tail: nearest valid pose).
+object_pose_source: "delivered"
+
+# --- Metadata (A6) ---
+finished_frames: 30           # fallback when no grasp release is found (AriaPhases.finished_frames)
+
+# --- Arm segmentation (V2) ---
+arm_prompt: "human arms . human hands ."
+box_threshold: 0.3
+text_threshold: 0.25
+dino_model_dir: "./checkpoints/grounding-dino-tiny"
+sam2_checkpoint: "/robot/robot-rfm/user/syf/code/cv/sam2/weights/sam2.1_hiera_tiny.pt"
+sam2_config: "configs/sam2.1/sam2.1_hiera_t.yaml"
+mask_area_jump_ratio: 0.5     # re-detect when mask area changes by more than this fraction
+
+# --- LaMa (V4) / VisualKpts (V5) ---
+lama_onnx: "./checkpoints/lama/lama_fp32.onnx"
+lama_cfg: "./cfg/preprocess/base/Lama.yaml"
+visualkpts_cfg: "./cfg/preprocess/base/VisualKpts.yaml"
+
+# --- QC rules (batch.py) ---
+qc_min_hand_frames: 30                 # exclude: fewer right-hand frames than this
+qc_box_longest_side_m: [0.15, 0.35]    # flag: anchor box longest side outside this range
+qc_min_mano_in_box: 0.9                # flag: MANO joints inside the delivered cam0 detector box
+qc_max_obj_rot_step_deg: 30.0          # flag: object token rotation jump between frames
+
+# --- Object render points (V3): 20 points on the first-frame mask contour (KptsSelector, as in the simulation),
+# lifted onto the delivered oriented box and moved rigidly with the delivered per-frame pose ---
+kpts_source: "mask_contour"      # bbox_corners (8 projected box corners) | mask_contour
+kptsselector_cfg: "cfg/preprocess/base/KptsSelector.yaml"
+# frames (rgb, mask_arm, rgb_WoArm) are shared with this session root through symlinks; only the keypoints change
+share_frames_from: "./data/apple_grasp_110/ego_stereo"

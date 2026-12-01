@@ -364,6 +364,15 @@ def build_scene(cfg: dict, robot: RobotSpec, cam: CameraSpec, out_name: Optional
     c.pos = list(cam_p)
     c.quat = _quat_wxyz(R_cam @ np.diag([1.0, -1.0, -1.0]))
     c.fovy = cam.fovy_deg
+    if cam.fx != cam.fy or (cam.cx, cam.cy) != (cam.width / 2, cam.height / 2):
+        # a general pinhole K (fovy alone means fx == fy and a centred principal point): MuJoCo ignores fovy
+        # once sensorsize is set; sensor in pixel units, so focal / principal are given in pixels. MuJoCo's
+        # principal offset has the opposite sign of (cx, cy) - image centre in both axes: checked by back-projecting
+        # the rendered depth with K (table z 1.2 mm, apple surface 4.0 cm from its centre, as with the D405)
+        c.resolution = [cam.width, cam.height]
+        c.sensor_size = [float(cam.width), float(cam.height)]
+        c.focal_pixel = [cam.fx, cam.fy]
+        c.principal_pixel = [cam.width / 2 - cam.cx, cam.height / 2 - cam.cy]
 
     # a few nice viewing cameras for videos
     for name, pos, look in [("front_view", [1.45, -0.55, 0.62], [0.42, 0.0, 0.05]),
