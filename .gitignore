@@ -39,6 +39,9 @@ events.out.tfevents.*
 *.onnx
 *.engine
 *.h5
+# the released inference weights (58 MB) are the only tracked weight file;
+# (optimizer state stripped; the full 174 MB checkpoint is kept locally under runs/)
+!release/apple_grasp_ep400/latest.pt
 
 # ---- Caches ----
 .hf_cache/
@@ -47,6 +50,7 @@ events.out.tfevents.*
 
 # ---- Local agent sessions (never commit transcripts) ----
 .claude-local/
+/CLAUDE.md
 
 # ---- Editors / OS ----
 .vscode/

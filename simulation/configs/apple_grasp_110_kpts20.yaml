@@ -24,7 +24,7 @@ mode: single               # one right arm: the apple data has a single right ha
 camera: apple_train        # the training camera's K (cameras.py)
 
 policy:
-  ckpt: ./runs/rollout_ckpt_snapshots/apple110k_ep400/latest.pt   # epoch 400 of apple_grasp_110_kpts20 (config.json + dataset_stats.json beside it)
+  ckpt: ./release/apple_grasp_ep400/latest.pt   # epoch 400 of apple_grasp_110_kpts20, inference-only (config.json + dataset_stats.json beside it)
 
 # Layout: both objects moved towards the middle of the policy camera's image (the training-matched layout put the
 # box mostly outside the image). Box fully in view on the left, apple on its right, as in the training data
